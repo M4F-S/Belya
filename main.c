@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/prctl.h>
 
 static bool skill_name_safe(const char *n) {
     if (!n) return false;
@@ -453,6 +454,17 @@ int main(int argc, char **argv) {
     if (stage_mode) {
         harness->stage_mode = true;
     }
+    /* Credentials must stay in the environment: the gateway reads them at init and
+       some tools read theirs per call (TAVILY_API_KEY). Non-dumpable makes
+       /proc/<pid>/environ root-only, so a child running as this same user cannot
+       read the keys back out of the parent process. /proc/self/status stays
+       readable from inside (verified), so RSS/telemetry is unaffected. */
+    if (prctl(PR_SET_DUMPABLE, 0) == 0) {
+        printf("[Security] non-dumpable: /proc/%d/environ is root-only\n", (int)getpid());
+    } else {
+        fprintf(stderr, "[Security] WARNING: PR_SET_DUMPABLE=0 failed; process env is readable by this uid\n");
+    }
+
     belya_harness_load_mcp_config(harness, "mcp_servers.json");
 
     if (telegram_mode) {
