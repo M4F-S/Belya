@@ -119,6 +119,11 @@ $(TGSEND_TARGET): $(TGSEND_SRCS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I. -o $@ $(TGSEND_SRCS) $(LIBS)
 
 # Exercises every registered tool through the real binary using a scripted model.
+# Phase 5a: --dump-prompt must reproduce a recorded turn without a model call,
+# without touching the session DB, and deterministically across runs.
+test-dumpprompt: $(TARGET)
+	BELYA_BIN=$$(pwd)/$(TARGET) python3 tests/test_dump_prompt.py
+
 test-tools: $(TARGET)
 	@BELYA_BIN=./$(TARGET) python3 tests/tool_probe.py ./$(TARGET) bash read_file write_file list_dir search_files git_status
 
@@ -247,5 +252,5 @@ prd-lock:
 # One command for the whole gate, runnable on any host with the dev headers
 # (Debian/Ubuntu: libcurl4-openssl-dev libsqlite3-dev) or inside the pinned
 # image via Dockerfile.verify. This is what CI should call.
-verify: $(TARGET) test test-mock test-perms test-tgrender test-tgsend test-sandbox test-retry test-compaction test-tools test-loop test_asan test-company-adv test-crucible
+verify: $(TARGET) test test-mock test-perms test-tgrender test-tgsend test-sandbox test-retry test-compaction test-tools test-dumpprompt test-loop test_asan test-company-adv test-crucible
 	@echo "verify: all targets passed"

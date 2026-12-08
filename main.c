@@ -197,6 +197,48 @@ static void load_env_file(const char *path) {
     fclose(fp);
 }
 
+/* Render the request JSON for one recorded turn. Read-only: no model call, no
+   network, no DB write (the agent's own DB is in-memory). Exit 0 on success,
+   2 when the session/turn cannot be found, 1 when serialisation fails. */
+static int belya_run_dump_prompt(ModelGateway *gateway, BelyaAgent *agent, sqlite3 *db,
+                                 const char *src, bool is_json_file, size_t turn) {
+    if (!gateway || !agent) return 1;
+    agent->prompt_dump_mode = true;
+
+    bool loaded = is_json_file ? belya_agent_load_messages_json(agent, src, turn)
+                               : belya_agent_load_session_db(agent, db, src, turn);
+    if (!loaded) {
+        fprintf(stderr, "dump-prompt: no messages found for '%s'%s\n", src,
+                turn ? " at that turn" : "");
+        return 2;
+    }
+
+    /* Self-telemetry reports the turn index the transcript ends on. */
+    size_t assistant_rows = 0;
+    for (size_t i = 0; i < agent->msg_count; i++) {
+        if (agent->messages[i].role && strcmp(agent->messages[i].role, "assistant") == 0)
+            assistant_rows++;
+    }
+    agent->turn_count = assistant_rows;
+
+    JsonValue *msgs = NULL;
+    JsonValue *tools = NULL;
+    belya_agent_build_request(agent, &msgs, &tools);
+    char *body = model_gateway_build_request_json(gateway, msgs, tools,
+                                                  gateway->model, gateway->endpoint);
+    int rc = 1;
+    if (body) {
+        fputs(body, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+        free(body);
+        rc = 0;
+    }
+    if (msgs) json_free(msgs);
+    if (tools) belya_agent_release_tools(tools);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     /* Provenance must answer before anything else: an operator asking "what is
      * running?" must not start the daemon, read .env, or probe the gateway. */
@@ -205,6 +247,13 @@ int main(int argc, char **argv) {
             printf("%s\n", belya_version_string());
             return 0;
         }
+    }
+
+    /* --dump-prompt is a read-only inspection mode: it must not import
+       credentials from .env (nothing in the dump path needs a key). */
+    bool dump_requested = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dump-prompt") == 0) dump_requested = true;
     }
 
     atexit(cleanup_terminal);
@@ -216,7 +265,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
 
-    load_env_file(".env");
+    if (!dump_requested) load_env_file(".env");
 
     // Unbuffered stdout for systemd journal visibility
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -232,6 +281,11 @@ int main(int argc, char **argv) {
     bool stage_mode = false;
     const char *preset_name = NULL;
     bool probe_only = false;
+    const char *dump_prompt_src = NULL;   /* session id, or a .json turn file */
+    const char *dump_db_path = "belya_memory.sqlite";
+    size_t dump_turn = 0;                 /* 0 = full recorded history */
+    int dump_channel = -1;                /* from the recorded system row */
+    sqlite3 *dump_db = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -255,6 +309,9 @@ int main(int argc, char **argv) {
             printf("  --export-dpo <file>        Export trajectory in Hermes DPO preference format and exit\n");
             printf("  --headless <prompt>        Alias for --prompt\n");
             printf("  --eval <prompt>            Alias for --prompt\n");
+            printf("  --dump-prompt <session|file.json>  Print the request JSON for a recorded turn and exit\n");
+            printf("  --dump-turn <n>            With --dump-prompt: keep history through the Nth user turn\n");
+            printf("  --dump-db <path>           Session DB for --dump-prompt (default belya_memory.sqlite)\n");
             printf("  --version                  Print build provenance (git SHA + build date) and exit\n\n");
             return 0;
         } else if (strcmp(argv[i], "--presets") == 0) {
@@ -305,9 +362,37 @@ int main(int argc, char **argv) {
             headless_prompt = argv[++i];
         } else if (strcmp(argv[i], "--stats-json") == 0 && i + 1 < argc) {
             stats_json_path = argv[++i];
+        } else if (strcmp(argv[i], "--dump-prompt") == 0 && i + 1 < argc) {
+            dump_prompt_src = argv[++i];
+        } else if (strcmp(argv[i], "--dump-turn") == 0 && i + 1 < argc) {
+            long t = atol(argv[++i]);
+            dump_turn = t > 0 ? (size_t)t : 0;
+        } else if (strcmp(argv[i], "--dump-db") == 0 && i + 1 < argc) {
+            dump_db_path = argv[++i];
         } else if (argv[i][0] != '-' && !headless_prompt) {
             headless_prompt = argv[i];
         }
+    }
+
+    /* --dump-prompt: read-only inspection. Open the session DB read-only and
+       silence init chatter so the JSON is the only thing on stdout. */
+    int dump_saved_stdout = -1;
+    bool dump_is_json_file = false;
+    if (dump_prompt_src) {
+        no_probe = true;
+        const char *dot = strrchr(dump_prompt_src, '.');
+        dump_is_json_file = (dot && strcmp(dot, ".json") == 0);
+        if (!dump_is_json_file) {
+            if (sqlite3_open_v2(dump_db_path, &dump_db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+                fprintf(stderr, "dump-prompt: cannot open '%s' read-only\n", dump_db_path);
+                if (dump_db) { sqlite3_close(dump_db); dump_db = NULL; }
+                return 2;
+            }
+            dump_channel = belya_agent_session_channel(dump_db, dump_prompt_src);
+        }
+        fflush(stdout);
+        dump_saved_stdout = dup(STDOUT_FILENO);
+        if (dump_saved_stdout >= 0) dup2(STDERR_FILENO, STDOUT_FILENO);
     }
 
     if (preset_name) {
@@ -414,7 +499,7 @@ int main(int argc, char **argv) {
         "These formatting rules take precedence over any repository guideline that asks for reports or evidence dumps.\n";
 
     char *daemon_prompt = NULL;
-    if (telegram_mode) {
+    if (telegram_mode || dump_channel == 1) {
         size_t plen = strlen(default_system_prompt) + strlen(telegram_channel_contract) + 1;
         daemon_prompt = malloc(plen);
         if (daemon_prompt) {
@@ -422,7 +507,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    BelyaAgent *agent = belya_agent_init(gateway, "belya_memory.sqlite",
+    /* Dump mode keeps the agent's own store in memory: the only DB it reads
+       is the session snapshot, opened read-only above. */
+    BelyaAgent *agent = belya_agent_init(gateway, dump_prompt_src ? ":memory:" : "belya_memory.sqlite",
                                          daemon_prompt ? daemon_prompt : default_system_prompt);
     free(daemon_prompt);
     if (!agent) {
@@ -453,6 +540,21 @@ int main(int argc, char **argv) {
     }
     if (stage_mode) {
         harness->stage_mode = true;
+    }
+
+    if (dump_prompt_src) {
+        if (dump_saved_stdout >= 0) {
+            fflush(stdout);
+            dup2(dump_saved_stdout, STDOUT_FILENO);
+            close(dump_saved_stdout);
+            dump_saved_stdout = -1;
+        }
+        int rc = belya_run_dump_prompt(gateway, agent, dump_db, dump_prompt_src,
+                                       dump_is_json_file, dump_turn);
+        if (dump_db) sqlite3_close(dump_db);
+        belya_harness_free(harness);   /* also frees the agent it was handed */
+        model_gateway_free(gateway);
+        return rc;
     }
     /* Credentials must stay in the environment: the gateway reads them at init and
        some tools read theirs per call (TAVILY_API_KEY). Non-dumpable makes

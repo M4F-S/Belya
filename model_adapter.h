@@ -68,6 +68,10 @@ void model_gateway_set_local(ModelGateway *gw, const char *endpoint, const char 
 void model_gateway_free(ModelGateway *gw);
 void model_gateway_response_free(ModelGatewayResponse *resp);
 
+/* Exact JSON body for one chat-completion POST (shared with --dump-prompt). */
+char *model_gateway_build_request_json(ModelGateway *self, const JsonValue *messages_json,
+                                       const JsonValue *tools_schema, const char *mod, const char *ep);
+
 size_t model_gateway_scavenge_tool_calls(const char *content, const char *reasoning,
                                          const char *const *known_tool_names, size_t known_count,
                                          ModelParsedToolCall **out_calls);

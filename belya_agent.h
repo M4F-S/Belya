@@ -41,6 +41,7 @@ typedef struct BelyaAgent {
     size_t total_cached_tokens;
     long long subagent_last_gc_mono; /* monotonic seconds of the last timed GC, 0 = never */
     char db_path[256];
+    bool prompt_dump_mode;      /* --dump-prompt: freeze volatile prompt fields */
     void (*pre_compact_hook)(void *userdata);
     void *pre_compact_userdata;
     void *user_data;
@@ -87,6 +88,20 @@ void belya_agent_set_auto_save_interval(BelyaAgent *agent, size_t interval);
 // Session Management
 bool belya_agent_save_session(BelyaAgent *agent, const char *session_id, const char *title);
 bool belya_agent_load_session(BelyaAgent *agent, const char *session_id);
+/* Load a recorded session from an explicit (read-only) connection. Falls back to
+   session_messages_archived when the live table holds nothing for the id.
+   max_user_turns > 0 truncates the history after that user turn inclusive, i.e.
+   the context as it stood when that turn was submitted. */
+bool belya_agent_load_session_db(BelyaAgent *agent, sqlite3 *db, const char *session_id,
+                                 size_t max_user_turns);
+/* Load the same message shape from a JSON turn file: an array of
+   {role, content, tool_call_id?, tool_calls?: [{id,name,arguments}]}. */
+bool belya_agent_load_messages_json(BelyaAgent *agent, const char *path, size_t max_user_turns);
+/* Exposed for --dump-prompt; identical to what belya_agent_step() sends. */
+void belya_agent_build_request(BelyaAgent *agent, JsonValue **out_messages, JsonValue **out_tools);
+void belya_agent_release_tools(JsonValue *tools);
+/* 1 = the recorded session used the Telegram channel contract, 0 = CLI, -1 = unknown */
+int belya_agent_session_channel(sqlite3 *db, const char *session_id);
 char *belya_agent_list_sessions(BelyaAgent *agent);
 
 // Skill Auto-Distillation & Trajectory Reflection
