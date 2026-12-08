@@ -282,15 +282,17 @@ static size_t curl_sink_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
     return total;
 }
 
-static ModelGatewayResponse openai_chat_complete_inner(ModelGateway *self, const JsonValue *messages_json, const JsonValue *tools_schema,
-                                                       const char *ep, const char *key, const char *mod, bool has_fallback) {
-    ModelGatewayResponse res = {0};
-    if (!ep || strlen(ep) == 0) {
-        res.content = xstrdup("Error: No endpoint configured for this tier.");
-        return res;
-    }
+/* Build the exact JSON body a chat-completion call would POST. Shared by the
+   live HTTP path (openai_chat_complete_inner) and `belya --dump-prompt`, so the
+   dump is the request the harness would really send, not a reconstruction.
+   The messages/tools arrays are borrowed, never owned: the wrapper drops the
+   shared references before freeing itself. Caller frees the returned string. */
+char *model_gateway_build_request_json(ModelGateway *self, const JsonValue *messages_json,
+                                       const JsonValue *tools_schema, const char *mod, const char *ep) {
+    if (!self || !messages_json) return NULL;
 
     JsonValue *payload = json_create_object();
+    if (!payload) return NULL;
     json_obj_add(payload, "model", json_create_string(mod ? mod : "hermes-3"));
     json_obj_add(payload, "messages", (JsonValue *)messages_json); // Shared reference
     if (tools_schema && tools_schema->type == JSON_ARRAY && tools_schema->u.array.count > 0) {
@@ -332,6 +334,18 @@ static ModelGatewayResponse openai_chat_complete_inner(ModelGateway *self, const
         }
     }
     json_free(payload);
+    return json_body;
+}
+
+static ModelGatewayResponse openai_chat_complete_inner(ModelGateway *self, const JsonValue *messages_json, const JsonValue *tools_schema,
+                                                       const char *ep, const char *key, const char *mod, bool has_fallback) {
+    ModelGatewayResponse res = {0};
+    if (!ep || strlen(ep) == 0) {
+        res.content = xstrdup("Error: No endpoint configured for this tier.");
+        return res;
+    }
+
+    char *json_body = model_gateway_build_request_json(self, messages_json, tools_schema, mod, ep);
 
     int max_attempts = self->max_retries > 0 ? self->max_retries : 1;
     unsigned int sleep_sec = 1;
