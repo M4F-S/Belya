@@ -90,6 +90,12 @@ def main():
     before = sha(db)
     sidecars_before = sorted(f for f in os.listdir(tmp) if f.startswith("sessions.sqlite"))
 
+    # The suite may already have created an agent DB in the tree (make verify
+    # runs model-calling targets before this one). The invariant is that the
+    # dump neither creates it nor modifies an existing one.
+    cwd_db = os.path.join(ROOT, "belya_memory.sqlite")
+    cwd_db_before = sha(cwd_db) if os.path.exists(cwd_db) else None
+
     # 1. full session
     r = run(["--dump-prompt", "telegram_active", "--dump-db", db], ROOT)
     check("exit 0", r.returncode == 0, r.stderr.decode()[-500:])
@@ -118,7 +124,9 @@ def main():
     check("session DB bytes unchanged", before == after)
     check("no WAL/shm sidecars created", sidecars_before == sidecars_after,
           f"{sidecars_before} -> {sidecars_after}")
-    check("no belya_memory.sqlite in cwd", not os.path.exists(os.path.join(ROOT, "belya_memory.sqlite")))
+    cwd_db_after = sha(cwd_db) if os.path.exists(cwd_db) else None
+    check("cwd agent DB neither created nor modified", cwd_db_before == cwd_db_after,
+          f"{cwd_db_before} -> {cwd_db_after}")
 
     # 3. turn truncation
     r = run(["--dump-prompt", "telegram_active", "--dump-turn", "1", "--dump-db", db], ROOT)
