@@ -119,6 +119,12 @@ $(TGSEND_TARGET): $(TGSEND_SRCS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I. -o $@ $(TGSEND_SRCS) $(LIBS)
 
 # Exercises every registered tool through the real binary using a scripted model.
+# Scheduler contract: a job's schedule decides when it fires (regression for
+# cron_tick firing far-future jobs immediately).
+test-cron: $(TARGET)
+	$(CC) $(CFLAGS) -I. -o $(BUILD_DIR)/test_cron tests/test_cron.c $$(ls *.o | grep -v '^main.o$$') $(LIBS)
+	./$(BUILD_DIR)/test_cron
+
 # Phase 5a: --dump-prompt must reproduce a recorded turn without a model call,
 # without touching the session DB, and deterministically across runs.
 test-dumpprompt: $(TARGET)
@@ -252,5 +258,5 @@ prd-lock:
 # One command for the whole gate, runnable on any host with the dev headers
 # (Debian/Ubuntu: libcurl4-openssl-dev libsqlite3-dev) or inside the pinned
 # image via Dockerfile.verify. This is what CI should call.
-verify: $(TARGET) test test-mock test-perms test-tgrender test-tgsend test-sandbox test-retry test-compaction test-tools test-dumpprompt test-loop test_asan test-company-adv test-crucible
+verify: $(TARGET) test test-mock test-perms test-tgrender test-tgsend test-sandbox test-retry test-compaction test-cron test-tools test-dumpprompt test-loop test_asan test-company-adv test-crucible
 	@echo "verify: all targets passed"
