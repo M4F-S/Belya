@@ -2860,9 +2860,19 @@ static void test_phase3_task_board_fts5_recall_and_cron(void) {
     assert(strstr(cron_jobs, "0 * * * *") != NULL);
     free(cron_jobs);
 
+    /* The schedule decides. `0 * * * *` is not due right now, so a tick must
+       NOT fire it (the old code fired every never-run job immediately). */
     DynString tick_logs = dyn_str_new();
     int fired = belya_agent_cron_tick(agent, &tick_logs);
-    assert(fired >= 1);
+    assert(fired == 0);
+    assert(strstr(tick_logs.data, "hourly_vacuum") == NULL);
+
+    /* Move the clock the way time would, then it must fire exactly once. */
+    assert(sqlite3_exec(agent->db,
+        "UPDATE cron_jobs SET next_run_at = datetime(CURRENT_TIMESTAMP, '-1 minute') WHERE name = 'hourly_vacuum';",
+        0, 0, 0) == SQLITE_OK);
+    fired = belya_agent_cron_tick(agent, &tick_logs);
+    assert(fired == 1);
     assert(strstr(tick_logs.data, "hourly_vacuum") != NULL);
     dyn_str_free(&tick_logs);
 

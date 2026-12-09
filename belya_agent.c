@@ -2200,16 +2200,103 @@ char *belya_agent_task_get(BelyaAgent *agent, int64_t task_id) {
     return ds.data;
 }
 
+/* Minimal scheduler: a 5-field cron spec (min hour dom month dow) with `*`,
+   N, a-b, lists and step values (field/step), plus "N s|m|h|d" intervals. Next epoch
+   (UTC-aligned minute) strictly after `now`, or 0 when the spec cannot be
+   satisfied within a year. Reasons for existing: the previous code stored
+   CURRENT_TIMESTAMP as next_run and fired every job whose last_run was NULL,
+   so a job scheduled for 1 January fired the moment cron_tick ran. */
+static bool cron_field_match(const char *field, int value, int min, int max) {
+    if (!field || !*field) return false;
+    if (strcmp(field, "*") == 0) return true;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", field);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        int step = 1;
+        char *slash = strchr(tok, '/');
+        size_t base_len = slash ? (size_t)(slash - tok) : strlen(tok);
+        char base[64];
+        snprintf(base, sizeof(base), "%.*s", (int)base_len, tok);
+        if (slash) { step = atoi(slash + 1); if (step <= 0) step = 1; }
+        int lo, hi;
+        if (strcmp(base, "*") == 0) { lo = min; hi = max; }
+        else if (strchr(base, '-')) {
+            char *dash = strchr(base, '-');
+            *dash = '\0';
+            lo = atoi(base);
+            hi = atoi(dash + 1);
+        } else {
+            lo = atoi(base);
+            hi = slash ? max : lo;
+        }
+        if (value < lo || value > hi) continue;
+        if ((value - lo) % step == 0) return true;
+    }
+    return false;
+}
+
+static long long cron_next_after(const char *spec, time_t now) {
+    if (!spec || !*spec) return 0;
+
+    /* Interval form: "90s", "5m", "2h", "1d", "every 5m". */
+    const char *iv = spec;
+    if (strncmp(iv, "every ", 6) == 0) iv += 6;
+    {
+        char unit = 0;
+        long n = 0;
+        if (sscanf(iv, "%ld%c", &n, &unit) == 2 && n > 0) {
+            long mult = 0;
+            if (unit == 's') mult = 1;
+            else if (unit == 'm') mult = 60;
+            else if (unit == 'h') mult = 3600;
+            else if (unit == 'd') mult = 86400;
+            if (mult > 0) return (long long)(now + n * mult);
+        }
+    }
+
+    char f[5][32];
+    if (sscanf(spec, "%31s %31s %31s %31s %31s", f[0], f[1], f[2], f[3], f[4]) != 5) return 0;
+
+    time_t t = now - (now % 60) + 60;
+    for (int i = 0; i < 60 * 24 * 366; i++, t += 60) {
+        struct tm tm;
+        if (!gmtime_r(&t, &tm)) return 0;
+        if (!cron_field_match(f[0], tm.tm_min, 0, 59)) continue;
+        if (!cron_field_match(f[1], tm.tm_hour, 0, 23)) continue;
+        if (!cron_field_match(f[2], tm.tm_mday, 1, 31)) continue;
+        if (!cron_field_match(f[3], tm.tm_mon + 1, 1, 12)) continue;
+        if (!cron_field_match(f[4], tm.tm_wday, 0, 6) &&
+            !(tm.tm_wday == 0 && cron_field_match(f[4], 7, 0, 7))) continue;
+        return (long long)t;
+    }
+    return 0;
+}
+
+static void cron_format_utc(long long epoch, char *out, size_t cap) {
+    time_t t = (time_t)epoch;
+    struct tm tm;
+    if (!gmtime_r(&t, &tm)) { snprintf(out, cap, "%s", "1970-01-01 00:00:00"); return; }
+    strftime(out, cap, "%Y-%m-%d %H:%M:%S", &tm);
+}
+
 int64_t belya_agent_cron_create(BelyaAgent *agent, const char *name, const char *schedule_cron, const char *prompt) {
     if (!agent || !agent->db || !name || !schedule_cron || !prompt) return -1;
+    long long next_at = cron_next_after(schedule_cron, time(NULL));
+    char next_buf[32];
+    if (next_at > 0) cron_format_utc(next_at, next_buf, sizeof(next_buf));
+    else snprintf(next_buf, sizeof(next_buf), "%s", "9999-12-31 23:59:59");
+
     const char *sql = "INSERT INTO cron_jobs (name, schedule_cron, prompt, next_run_at, is_active) "
-                      "VALUES (?, ?, ?, CURRENT_TIMESTAMP, 1) "
-                      "ON CONFLICT(name) DO UPDATE SET schedule_cron=excluded.schedule_cron, prompt=excluded.prompt, is_active=1;";
+                      "VALUES (?, ?, ?, ?, 1) "
+                      "ON CONFLICT(name) DO UPDATE SET schedule_cron=excluded.schedule_cron, prompt=excluded.prompt, "
+                      "next_run_at=excluded.next_run_at, is_active=1;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 2, schedule_cron, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 3, prompt, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 4, next_buf, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return -1;
@@ -2247,8 +2334,10 @@ char *belya_agent_cron_list(BelyaAgent *agent) {
 
 int belya_agent_cron_tick(BelyaAgent *agent, DynString *out_logs) {
     if (!agent || !agent->db) return 0;
+    /* next_run_at is authoritative: a job whose last_run is NULL is NOT due
+       just because it has never run (that fired far-future jobs immediately). */
     const char *sql = "SELECT id, name, schedule_cron, prompt FROM cron_jobs "
-                      "WHERE is_active = 1 AND (next_run_at <= CURRENT_TIMESTAMP OR last_run_at IS NULL);";
+                      "WHERE is_active = 1 AND next_run_at IS NOT NULL AND next_run_at <= CURRENT_TIMESTAMP;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) != SQLITE_OK) return 0;
     int fired = 0;
@@ -2262,11 +2351,18 @@ int belya_agent_cron_tick(BelyaAgent *agent, DynString *out_logs) {
         }
         belya_agent_log_timeline(agent, "cron_fired", name ? name : "job");
 
+        const char *spec = (const char *)sqlite3_column_text(stmt, 2);
+        long long next_at = spec ? cron_next_after(spec, time(NULL)) : 0;
+        char next_buf[32];
+        if (next_at > 0) cron_format_utc(next_at, next_buf, sizeof(next_buf));
+        else snprintf(next_buf, sizeof(next_buf), "%s", "9999-12-31 23:59:59");
+
         sqlite3_stmt *up = NULL;
         const char *up_sql = "UPDATE cron_jobs SET last_run_at = CURRENT_TIMESTAMP, "
-                             "next_run_at = datetime(CURRENT_TIMESTAMP, '+60 seconds') WHERE id = ?;";
+                             "next_run_at = ? WHERE id = ?;";
         if (sqlite3_prepare_v2(agent->db, up_sql, -1, &up, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(up, 1, cid);
+            sqlite3_bind_text(up, 1, next_buf, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(up, 2, cid);
             sqlite3_step(up);
             sqlite3_finalize(up);
         }
@@ -2647,7 +2743,9 @@ bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const cha
     char summary[512];
     snprintf(summary, sizeof(summary), "DPO dataset (%d pairs) exported to %s", emitted_pairs, out_path);
     belya_agent_log_timeline(agent, "dpo_exported", summary);
-    return true;
+    /* A zero-pair export used to return true and leave a 0-byte file: a silent
+       no-op is worse than a failure, because the caller sees exit 0. */
+    return emitted_pairs > 0;
 }
 
 char *belya_agent_search_conversations(BelyaAgent *agent, const char *query) {
