@@ -120,6 +120,11 @@ static inline bool is_safe_shell_path(const char *p) {
     return true;
 }
 
+/* Wall-clock budget for a syntax preflight child. Generous on purpose: a slow
+   or heavily loaded host must never be mistaken for "file compiles cleanly".
+   With python3 -S a real check finishes in ~20-200ms, so this is pure headroom. */
+#define PREFLIGHT_TIMEOUT_MS 10000
+
 char *belya_harness_preflight_check(const char *path) {
     if (!path) return NULL;
     const char *ext = strrchr(path, '.');
@@ -134,7 +139,11 @@ char *belya_harness_preflight_check(const char *path) {
        <dir>/__pycache__, so a root-owned or read-only cache directory turns a
        valid file into a false "syntax error". compile() checks the source
        without writing anything to disk. */
-    char *const py_argv[] = {"python3", "-c",
+    /* -S skips site initialization, which on Debian/Ubuntu loads the apport
+       excepthook: that hook alone added 0.5-2.3s to Python startup for a
+       SyntaxError and made the 2s poll window a coin flip under load. With -S
+       startup is ~20ms, so the deadline is no longer in the measurement path. */
+    char *const py_argv[] = {"python3", "-S", "-c",
         "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')",
         (char *)path, NULL};
     char *const js_argv[] = {"node", "--check", (char *)path, NULL};
@@ -223,7 +232,7 @@ char *belya_harness_preflight_check(const char *path) {
 
     DynString raw_out = dyn_str_new();
     char buf[512];
-    int timeout_ms = 2000;
+    int timeout_ms = PREFLIGHT_TIMEOUT_MS;
 
     while (timeout_ms > 0) {
         int poll_res = poll(&pfd, 1, 100);
@@ -252,7 +261,12 @@ char *belya_harness_preflight_check(const char *path) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
         dyn_str_free(&raw_out);
-        return NULL;
+        /* A timeout means the checker did not finish. Reporting NULL here would
+           claim "no syntax error" when in fact nothing was verified, so surface
+           it as an inconclusive diagnostic instead of a silent pass. */
+        DynString tdiag = dyn_str_new();
+        dyn_str_appendf(&tdiag, "Preflight inconclusive: %s check exceeded %d ms (toolchain may be missing or the host is overloaded).\n\n[Structured Compiler Diagnostics]\n{\n  \"file\": \"%s\",\n  \"status\": \"unknown\",\n  \"raw_output\": \"preflight timeout\"\n}", ext, PREFLIGHT_TIMEOUT_MS, path);
+        return tdiag.data;
     }
 
     waitpid(pid, &status, 0);
