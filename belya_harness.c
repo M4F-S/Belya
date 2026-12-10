@@ -2714,6 +2714,38 @@ size_t belya_harness_index_symbols(BelyaHarness *h, const char *dir_path) {
         return 0;
     }
 
+    /* Replace, never append: a rebuild must not leave the previous generation's
+       rows behind. Lookups order by kind only, so an older row silently shadows
+       the correct one for ever. Both spellings of the same directory exist in a
+       deployed DB ("x.c" under "." and "/abs/dir/x.c"), so both are cleared. */
+    char del_rel[8192];
+    char del_abs[8192];
+    char real_target[4096];
+    char cwd_buf[4096];
+    char cwd_real[4096];
+    bool target_is_cwd = false;
+    if (realpath(target, real_target) == NULL) {
+        snprintf(real_target, sizeof(real_target), "%s", target);
+    }
+    if (getcwd(cwd_buf, sizeof(cwd_buf)) != NULL && realpath(cwd_buf, cwd_real) != NULL &&
+        strcmp(real_target, cwd_real) == 0) {
+        target_is_cwd = true;
+    }
+    if (target_is_cwd) {
+        snprintf(del_rel, sizeof(del_rel), "./%%");
+        snprintf(del_abs, sizeof(del_abs), "%s/%%", real_target);
+    } else {
+        snprintf(del_rel, sizeof(del_rel), "%s/%%", target);
+        snprintf(del_abs, sizeof(del_abs), "%s/%%", target);
+    }
+    sqlite3_stmt *del_stmt = NULL;
+    if (sqlite3_prepare_v2(db, "DELETE FROM symbols WHERE file_path LIKE ? OR file_path LIKE ?;", -1, &del_stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(del_stmt, 1, del_rel, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(del_stmt, 2, del_abs, -1, SQLITE_TRANSIENT);
+        sqlite3_step(del_stmt);
+        sqlite3_finalize(del_stmt);
+    }
+
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
@@ -3019,6 +3051,107 @@ size_t belya_harness_index_symbols(BelyaHarness *h, const char *dir_path) {
     return count;
 }
 
+/* Cheap content fingerprint for the files an index pass would read. */
+static void symbol_source_fingerprint(const char *dir, char *out, size_t out_sz) {
+    const char *target = (dir && dir[0] != '\0') ? dir : ".";
+    unsigned long files = 0;
+    unsigned long long total_size = 0;
+    unsigned long long newest = 0;
+
+    DIR *d = opendir(target);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            const char *ext = strrchr(ent->d_name, '.');
+            if (!ext) continue;
+            if (strcmp(ext, ".c") != 0 && strcmp(ext, ".h") != 0 && strcmp(ext, ".cpp") != 0 &&
+                strcmp(ext, ".cc") != 0 && strcmp(ext, ".py") != 0 && strcmp(ext, ".js") != 0 &&
+                strcmp(ext, ".mjs") != 0 && strcmp(ext, ".ts") != 0 && strcmp(ext, ".tsx") != 0 &&
+                strcmp(ext, ".rs") != 0 && strcmp(ext, ".go") != 0) {
+                continue;
+            }
+            char fpath[8192];
+            snprintf(fpath, sizeof(fpath), "%s/%s", target, ent->d_name);
+            struct stat st;
+            if (stat(fpath, &st) != 0) continue;
+            files++;
+            total_size += (unsigned long long)st.st_size;
+            unsigned long long mtime = (unsigned long long)st.st_mtime;
+            if (mtime > newest) newest = mtime;
+        }
+        closedir(d);
+    }
+    snprintf(out, out_sz, "v1:%lu:%llu:%llu", files, total_size, newest);
+}
+
+size_t belya_harness_refresh_symbols(BelyaHarness *h, const char *dir_path) {
+    if (!h || !h->agent || !h->agent->db) return 0;
+
+    sqlite3 *db = h->agent->db;
+    const char *target;
+    if (dir_path && dir_path[0] != '\0') {
+        target = dir_path;
+    } else if (g_workspace_root_set && g_workspace_root[0] != '\0') {
+        target = g_workspace_root;
+    } else {
+        target = ".";
+    }
+
+    /* Keep the historical spelling ("." with "./file.c" rows) when the root is
+       simply the current directory, so a rebuild replaces that generation. */
+    char cwd_probe[4096];
+    char target_real[4096];
+    char cwd_real[4096];
+    if (target[0] == '/' && getcwd(cwd_probe, sizeof(cwd_probe)) != NULL &&
+        realpath(target, target_real) != NULL && realpath(cwd_probe, cwd_real) != NULL &&
+        strcmp(target_real, cwd_real) == 0) {
+        target = ".";
+    }
+
+    sqlite3_exec(db,
+        "CREATE TABLE IF NOT EXISTS symbols_meta ("
+        "  dir TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, updated_at INTEGER NOT NULL"
+        ");", 0, 0, 0);
+
+    char fingerprint[128];
+    symbol_source_fingerprint(target, fingerprint, sizeof(fingerprint));
+
+    char stored[128] = {0};
+    bool have_stored = false;
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT fingerprint FROM symbols_meta WHERE dir = ?;", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, target, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *fp = (const char *)sqlite3_column_text(q, 0);
+            if (fp) {
+                snprintf(stored, sizeof(stored), "%s", fp);
+                have_stored = true;
+            }
+        }
+        sqlite3_finalize(q);
+    }
+
+    if (have_stored && strcmp(stored, fingerprint) == 0) {
+        return 0; /* current generation already indexed */
+    }
+
+    size_t indexed = belya_harness_index_symbols(h, target);
+
+    sqlite3_stmt *u = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO symbols_meta (dir, fingerprint, updated_at) VALUES (?, ?, ?);",
+            -1, &u, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(u, 1, target, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(u, 2, fingerprint, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(u, 3, (sqlite3_int64)time(NULL));
+        sqlite3_step(u);
+        sqlite3_finalize(u);
+    }
+
+    return indexed;
+}
+
 char *belya_harness_generate_repo_map(BelyaHarness *h, size_t max_tokens) {
     if (!h || !h->agent || !h->agent->db) return NULL;
     sqlite3 *db = h->agent->db;
@@ -3031,9 +3164,8 @@ char *belya_harness_generate_repo_map(BelyaHarness *h, size_t max_tokens) {
         }
         sqlite3_finalize(cnt_stmt);
     }
-    if (total_syms == 0) {
-        belya_harness_index_symbols(h, ".");
-    }
+    (void)total_syms;
+    belya_harness_refresh_symbols(h, NULL);
 
     const char *sql = "SELECT file_path, symbol_name, kind FROM symbols "
                       "WHERE kind IN ('FUNC_DEF', 'CLASS_DEF', 'STRUCT_DEF') "
@@ -3086,13 +3218,12 @@ char *belya_harness_goto_definition(BelyaHarness *h, const char *symbol_name) {
         return xstrdup("Error: Agent database unavailable.");
     }
 
+    belya_harness_refresh_symbols(h, NULL);
+
     sqlite3_stmt *stmt = NULL;
     const char *q = "SELECT file_path, kind, start_line, end_line, signature FROM symbols WHERE symbol_name = ? AND kind != 'CALL' ORDER BY (CASE kind WHEN 'FUNC_DEF' THEN 1 WHEN 'STRUCT_DEF' THEN 2 ELSE 3 END) LIMIT 5;";
     if (sqlite3_prepare_v2(h->agent->db, q, -1, &stmt, NULL) != SQLITE_OK) {
-        belya_harness_index_symbols(h, ".");
-        if (sqlite3_prepare_v2(h->agent->db, q, -1, &stmt, NULL) != SQLITE_OK) {
-            return xstrdup("Error: Failed to query symbols database.");
-        }
+        return xstrdup("Error: Failed to query symbols database.");
     }
 
     sqlite3_bind_text(stmt, 1, symbol_name, -1, SQLITE_TRANSIENT);
@@ -3132,13 +3263,12 @@ char *belya_harness_find_callers(BelyaHarness *h, const char *symbol_name) {
         return xstrdup("Error: Agent database unavailable.");
     }
 
+    belya_harness_refresh_symbols(h, NULL);
+
     sqlite3_stmt *stmt = NULL;
     const char *q = "SELECT file_path, start_line, signature FROM symbols WHERE symbol_name = ? AND kind = 'CALL' ORDER BY file_path, start_line LIMIT 30;";
     if (sqlite3_prepare_v2(h->agent->db, q, -1, &stmt, NULL) != SQLITE_OK) {
-        belya_harness_index_symbols(h, ".");
-        if (sqlite3_prepare_v2(h->agent->db, q, -1, &stmt, NULL) != SQLITE_OK) {
-            return xstrdup("Error: Failed to query callers database.");
-        }
+        return xstrdup("Error: Failed to query callers database.");
     }
 
     sqlite3_bind_text(stmt, 1, symbol_name, -1, SQLITE_TRANSIENT);
@@ -3193,9 +3323,8 @@ char *belya_harness_slice_ast(BelyaHarness *h, const char *target_symbol, size_t
         if (sqlite3_step(cnt_stmt) == SQLITE_ROW) total_syms = sqlite3_column_int(cnt_stmt, 0);
         sqlite3_finalize(cnt_stmt);
     }
-    if (total_syms == 0) {
-        belya_harness_index_symbols(h, ".");
-    }
+    (void)total_syms;
+    belya_harness_refresh_symbols(h, NULL);
 
     // 2. Query target symbol definition
     const char *q_def = "SELECT file_path, kind, start_line, end_line, signature FROM symbols "
@@ -6397,6 +6526,24 @@ char *belya_harness_enter_worktree(BelyaHarness *h, const char *branch_or_id) {
         snprintf(h->original_worktree_cwd, sizeof(h->original_worktree_cwd), "%s", h->cwd);
     }
 
+    /* The file-tool jail root is process-global and must survive the round
+       trip. Re-deriving it from original_worktree_cwd on exit narrowed the jail
+       to whatever directory the agent happened to be in when it entered, so
+       every write elsewhere in the workspace was then refused (P03). */
+    if (g_workspace_root_set && g_workspace_root[0] != '\0') {
+        snprintf(h->original_workspace_root, sizeof(h->original_workspace_root), "%s", g_workspace_root);
+    } else {
+        char root_now[4096];
+        bool captured = false;
+        if (getcwd(root_now, sizeof(root_now)) != NULL &&
+            realpath(root_now, h->original_workspace_root) != NULL) {
+            captured = true;
+        }
+        if (!captured) {
+            snprintf(h->original_workspace_root, sizeof(h->original_workspace_root), "%s", h->original_worktree_cwd);
+        }
+    }
+
     char wt_id[128];
     if (branch_or_id && strlen(branch_or_id) > 0) {
         snprintf(wt_id, sizeof(wt_id), "wt_%s", branch_or_id);
@@ -6461,7 +6608,12 @@ char *belya_harness_leave_worktree(BelyaHarness *h, bool keep) {
         return xstrdup("Error: Failed to restore original working directory.");
     }
     snprintf(h->cwd, sizeof(h->cwd), "%s", h->original_worktree_cwd);
-    if (!realpath(h->cwd, g_workspace_root)) {
+    if (h->original_workspace_root[0] != '\0') {
+        if (!realpath(h->original_workspace_root, g_workspace_root)) {
+            snprintf(g_workspace_root, sizeof(g_workspace_root), "%s", h->original_workspace_root);
+        }
+        h->original_workspace_root[0] = '\0';
+    } else if (!realpath(h->cwd, g_workspace_root)) {
         snprintf(g_workspace_root, sizeof(g_workspace_root), "%s", h->cwd);
     }
     g_workspace_root_set = true;

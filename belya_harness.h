@@ -155,6 +155,7 @@ struct BelyaHarness {
     // 2026 Competitive Parity Phase 4: Plan Mode Gate & Git Worktree Sandbox
     bool plan_mode;
     char original_worktree_cwd[4096];
+    char original_workspace_root[4096];
     char active_worktree_path[4096];
     bool in_worktree;
 
@@ -224,6 +225,10 @@ void belya_harness_free(BelyaHarness *h);
 
 // Late-2026 Phase 3: AST Symbol Graph Navigation & ROMA Task Trees
 size_t belya_harness_index_symbols(BelyaHarness *h, const char *dir_path);
+
+/* Re-index the directory only when its source fingerprint changed, so lookups
+ * never serve a symbol table built from an older revision of the tree. */
+size_t belya_harness_refresh_symbols(BelyaHarness *h, const char *dir_path);
 char *belya_harness_goto_definition(BelyaHarness *h, const char *symbol_name);
 char *belya_harness_find_callers(BelyaHarness *h, const char *symbol_name);
 
