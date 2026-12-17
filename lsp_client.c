@@ -540,40 +540,65 @@ void lsp_client_free(LspClient *client) {
     free(client);
 }
 
+static char *lsp_unknown_status(const char *cmd, const char *why) {
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"status\": \"unknown\", \"diagnostics\": [], \"reason\": \"language server '%s' %s\"}",
+             cmd ? cmd : "?", why ? why : "did not complete the check");
+    return strdup(buf);
+}
+
+/* Every outcome is now explicit JSON status — "unavailable" (no server for this
+ * file type), "unknown" (a server exists but the check could not complete) or
+ * "clean" (a server ran and reported no errors) — except real diagnostics,
+ * which stay human-readable text. NULL used to mean both "no server installed"
+ * and "clean", so the tool reported {"status": "clean"} on hosts where nothing
+ * was ever checked. */
 char *lsp_preflight_diagnostics(const char *file_path) {
     if (!file_path) return NULL;
     LspServerType type = lsp_detect_server_for_file(file_path);
-    if (type == LSP_SERVER_NONE) return NULL;
+    if (type == LSP_SERVER_NONE) {
+        return strdup("{\"status\": \"unavailable\", \"diagnostics\": [], \"reason\": \"no language server is configured for this file type\"}");
+    }
 
     const char *cmd = lsp_server_command(type);
-    if (!cmd || !check_binary_in_path(cmd)) return NULL;
+    if (!cmd) {
+        return strdup("{\"status\": \"unavailable\", \"diagnostics\": [], \"reason\": \"no language server is configured for this file type\"}");
+    }
+    if (!check_binary_in_path(cmd)) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "{\"status\": \"unavailable\", \"diagnostics\": [], \"reason\": \"language server '%s' is not installed\"}",
+                 cmd);
+        return strdup(buf);
+    }
 
     LspClient *client = lsp_client_spawn(type, NULL);
-    if (!client) return NULL;
+    if (!client) return lsp_unknown_status(cmd, "could not start");
 
     if (!lsp_client_initialize(client)) {
         lsp_client_free(client);
-        return NULL;
+        return lsp_unknown_status(cmd, "failed to initialize");
     }
 
     if (!lsp_client_did_open(client, file_path, NULL)) {
         lsp_client_free(client);
-        return NULL;
+        return lsp_unknown_status(cmd, "rejected the didOpen notification");
     }
 
     char *raw_diag = lsp_client_get_diagnostics(client, file_path, 800);
     lsp_client_free(client);
 
-    if (!raw_diag) return NULL;
+    if (!raw_diag) return lsp_unknown_status(cmd, "returned no diagnostics response");
 
     // Check if errors exist in raw_diag
     JsonValue *jv = json_parse(raw_diag);
     free(raw_diag);
-    if (!jv) return NULL;
+    if (!jv) return lsp_unknown_status(cmd, "returned diagnostics that were not JSON");
 
     if (jv->type != JSON_ARRAY || jv->u.array.count == 0) {
         json_free(jv);
-        return NULL;
+        return strdup("{\"status\": \"clean\", \"diagnostics\": []}");
     }
 
     // Format structured compiler diagnostic
@@ -602,7 +627,7 @@ char *lsp_preflight_diagnostics(const char *file_path) {
 
     json_free(jv);
 
-    if (!has_error) return NULL;
+    if (!has_error) return strdup("{\"status\": \"clean\", \"diagnostics\": []}");
 
     char *result = (char *)malloc(pos + 1);
     if (result) {

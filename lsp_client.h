@@ -58,7 +58,9 @@ void lsp_client_shutdown(LspClient *client);
 void lsp_client_free(LspClient *client);
 
 // High-level Pre-Flight Compiler Watchdog hook:
-// Analyzes file with stdio LSP if server is installed; returns structured compiler diagnostic or NULL.
+// Analyzes file with stdio LSP if server is installed. Always returns a JSON
+// status object ("clean" / "unavailable" / "unknown") or a diagnostics report;
+// NULL only for a NULL path. Callers must never read absence as "clean".
 char *lsp_preflight_diagnostics(const char *file_path);
 
 #ifdef __cplusplus

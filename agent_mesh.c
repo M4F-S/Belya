@@ -325,6 +325,13 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
         return true;
     }
 
+    /* A named peer may only resolve to that peer's own socket. Calling ourselves
+       is never a peer consultation; refusing here means a down peer ends as an
+       honest "offline" instead of the caller reading its own acknowledgement as
+       the peer's answer (observed: target 'almaz' with no almaz socket present
+       fell through to this node's socket and returned [Belya Peer Response]). */
+    if (mesh->agent_name[0] != '\0' && strcmp(tgt, mesh->agent_name) == 0) return false;
+
     // If running in client mode on a shared socket (e.g. test harness)
     if (mesh->is_client && mesh->socket_path[0] != '\0') {
         if (access(mesh->socket_path, F_OK) == 0) {
@@ -349,19 +356,24 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
         return true;
     }
 
-    // Check instance custom socket if not self
-    if (mesh->socket_path[0] != '\0' && access(mesh->socket_path, F_OK) == 0) {
-        safe_copy_str(out_path, mesh->socket_path, out_max);
-        return true;
+    /* Legacy shared path. It is a symlink to whichever node started first, so it
+       is only this peer's socket when the link target is named after it. */
+    char link_target[108];
+    ssize_t ln = readlink("/run/agent-mesh/mesh.sock", link_target, sizeof(link_target) - 1);
+    if (ln > 0) {
+        link_target[ln] = '\0';
+        const char *base = strrchr(link_target, '/');
+        base = base ? base + 1 : link_target;
+        char want[96];
+        snprintf(want, sizeof(want), "%.80s.sock", tgt);
+        if (strcmp(base, want) == 0) {
+            safe_copy_str(out_path, "/run/agent-mesh/mesh.sock", out_max);
+            return true;
+        }
     }
 
-    // Check shared mesh.sock
-    if (access("/run/agent-mesh/mesh.sock", F_OK) == 0) {
-        safe_copy_str(out_path, "/run/agent-mesh/mesh.sock", out_max);
-        return true;
-    }
-
-    // Default fallback
+    // Default fallback: the peer's own path. Nobody listening -> connect fails ->
+    // caller reports the peer offline.
     safe_copy_str(out_path, cand1, out_max);
     return true;
 }
