@@ -6433,6 +6433,167 @@ static void test_bash_e2big_reports_failure(void) {
     model_gateway_free(gw);
 }
 
+/* ==========================================================================
+   Block 1 — tool honesty. Each case reproduces a false report found by the
+   standalone probe against c811ab95 (2026-12-13); all five were lies the
+   agent would act on, not crashes.
+   ========================================================================== */
+static void test_block1_tool_honesty(void) {
+    {
+        printf("[Test] Block 1: task_update refuses a missing id and writes no timeline entry...\n");
+        ModelGateway *gw = model_gateway_init("http://127.0.0.1:1/v1/chat/completions", "k", "m");
+        BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+        BelyaHarness *h = belya_harness_init(agent);
+        assert(h != NULL);
+        BelyaToolCallback upd = get_tool_cb(h, "task_update");
+        assert(upd != NULL);
+
+        JsonValue *a = json_create_object();
+        json_obj_add(a, "id", json_create_number(9999));
+        json_obj_add(a, "status", json_create_string("completed"));
+        char *res = upd(agent, a);
+        assert(res != NULL);
+        assert(strstr(res, "Error:") != NULL);
+        assert(strstr(res, "updated successfully") == NULL);
+        free(res);
+        json_free(a);
+
+        int64_t tid = belya_agent_task_create(agent, "block1 task", "d", NULL, "Belya");
+        assert(tid == 1);
+        a = json_create_object();
+        json_obj_add(a, "id", json_create_number((double)tid));
+        json_obj_add(a, "status", json_create_string("in_progress"));
+        res = upd(agent, a);
+        assert(res != NULL && strstr(res, "updated successfully") != NULL);
+        free(res);
+        json_free(a);
+
+        sqlite3_stmt *st = NULL;
+        assert(sqlite3_prepare_v2(agent->db,
+            "SELECT COUNT(*) FROM agent_timeline WHERE event_type='task_updated' AND summary LIKE '%9999%';",
+            -1, &st, NULL) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_ROW);
+        assert(sqlite3_column_int(st, 0) == 0);
+        sqlite3_finalize(st);
+        belya_harness_free(h);
+        model_gateway_free(gw);
+    }
+
+    {
+        printf("[Test] Block 1: cron_create reports the real job row id...\n");
+        ModelGateway *gw = model_gateway_init("http://127.0.0.1:1/v1/chat/completions", "k", "m");
+        BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+        int64_t id1 = belya_agent_cron_create(agent, "block1-job-a", "0 3 * * *", "p");
+        assert(id1 > 0);
+        int64_t id2 = belya_agent_cron_create(agent, "block1-job-b", "0 4 * * *", "p");
+        assert(id2 > id1);
+        /* ON CONFLICT(name) DO UPDATE reuses the existing row: same id back. */
+        int64_t again = belya_agent_cron_create(agent, "block1-job-a", "0 5 * * *", "p2");
+        assert(again == id1);
+        sqlite3_stmt *st = NULL;
+        assert(sqlite3_prepare_v2(agent->db, "SELECT id FROM cron_jobs WHERE name='block1-job-b';",
+            -1, &st, NULL) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_ROW);
+        assert(sqlite3_column_int64(st, 0) == id2);
+        sqlite3_finalize(st);
+        assert(sqlite3_prepare_v2(agent->db,
+            "SELECT COUNT(*) FROM agent_timeline WHERE event_type='cron_created';",
+            -1, &st, NULL) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_ROW);
+        assert(sqlite3_column_int(st, 0) == 3);
+        sqlite3_finalize(st);
+        belya_agent_free(agent);
+        model_gateway_free(gw);
+    }
+
+    {
+        printf("[Test] Block 1: find_callers reports the true total when the list is capped...\n");
+        FILE *f = fopen("block1_callers_probe.c", "w");
+        assert(f != NULL);
+        for (int i = 0; i < 35; i++)
+            fprintf(f, "int block1_cprobe_%d(void) { return block1_target_fn(); }\n", i);
+        fclose(f);
+        ModelGateway *gw = model_gateway_init("http://127.0.0.1:1/v1/chat/completions", "k", "m");
+        BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+        BelyaHarness *h = belya_harness_init(agent);
+        assert(h != NULL);
+        BelyaToolCallback fc = get_tool_cb(h, "find_callers");
+        assert(fc != NULL);
+        JsonValue *a = json_create_object();
+        json_obj_add(a, "symbol", json_create_string("block1_target_fn"));
+        char *res = fc(agent, a);
+        assert(res != NULL);
+        /* test_suite.c itself references the symbol, so read the true total
+           from the index rather than pinning a magic number. */
+        sqlite3_stmt *st = NULL;
+        assert(sqlite3_prepare_v2(agent->db,
+            "SELECT COUNT(*) FROM symbols WHERE symbol_name='block1_target_fn' AND kind='CALL';",
+            -1, &st, NULL) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_ROW);
+        int total = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        assert(total >= 35);
+        char want[96];
+        snprintf(want, sizeof(want), "Total Callers: %d (showing first 30)", total);
+        assert(strstr(res, want) != NULL);
+        free(res);
+        json_free(a);
+        unlink("block1_callers_probe.c");
+        belya_harness_free(h);
+        model_gateway_free(gw);
+    }
+
+    {
+        printf("[Test] Block 1: mesh never resolves a named peer to its own socket...\n");
+        unlink("/tmp/block1_self_mesh.sock");
+        AgentMesh *m = agent_mesh_init("belya", "/tmp/block1_self_mesh.sock");
+        assert(m != NULL);
+        assert(agent_mesh_start(m) == true);
+        char *no_peer = agent_mesh_consult(m, "block1_no_such_peer", "consult", "{}", 300);
+        assert(no_peer == NULL);
+        char *self = agent_mesh_consult(m, "belya", "consult", "{}", 300);
+        assert(self == NULL);
+        agent_mesh_free(m);
+        unlink("/tmp/block1_self_mesh.sock");
+    }
+
+    {
+        printf("[Test] Block 1: lsp diagnostics says unavailable, never clean, without a server...\n");
+        ModelGateway *gw = model_gateway_init("http://127.0.0.1:1/v1/chat/completions", "k", "m");
+        BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+        BelyaHarness *h = belya_harness_init(agent);
+        assert(h != NULL);
+        BelyaToolCallback lq = get_tool_cb(h, "lsp_query");
+        assert(lq != NULL);
+        const char *saved = getenv("PATH");
+        char *saved_copy = strdup(saved ? saved : "");
+        assert(saved_copy != NULL);
+        assert(setenv("PATH", "/nonexistent", 1) == 0);
+        JsonValue *a = json_create_object();
+        json_obj_add(a, "file", json_create_string("block1_probe.c"));
+        char *res = lq(agent, a);
+        assert(res != NULL);
+        assert(strstr(res, "\"unavailable\"") != NULL);
+        assert(strstr(res, "\"clean\"") == NULL);
+        free(res);
+        json_free(a);
+        assert(setenv("PATH", saved_copy, 1) == 0);
+        free(saved_copy);
+
+        /* A file type with no configured server is "unavailable", not "clean". */
+        a = json_create_object();
+        json_obj_add(a, "file", json_create_string("block1_notes.unknownext"));
+        res = lq(agent, a);
+        assert(res != NULL);
+        assert(strstr(res, "\"unavailable\"") != NULL);
+        assert(strstr(res, "\"clean\"") == NULL);
+        free(res);
+        json_free(a);
+        belya_harness_free(h);
+        model_gateway_free(gw);
+    }
+}
+
 int main(void) {
     printf("\n================ Running BelyaHarness & BelyaAgent Super Strict Test Suite ================\n");
     test_dyn_string();
@@ -6522,6 +6683,7 @@ int main(void) {
     test_mcp_body_sse_detection();
     test_corrupt_memory_db_reports_error();
     test_bash_e2big_reports_failure();
+    test_block1_tool_honesty();
     printf("================ All Tests Passed Successfully (87/87 - 100%%) ================\n\n");
     return 0;
 }

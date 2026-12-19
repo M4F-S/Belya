@@ -2132,8 +2132,12 @@ bool belya_agent_task_update(BelyaAgent *agent, int64_t task_id, const char *sta
         return false;
     }
     int rc = sqlite3_step(stmt);
+    /* An UPDATE that matches no row still reports SQLITE_DONE. Treating DONE as
+       success told the caller "Task #N updated" (and logged it) for a task that
+       does not exist; the row count is the only proof anything changed. */
+    int changed = (rc == SQLITE_DONE) ? sqlite3_changes(agent->db) : 0;
     sqlite3_finalize(stmt);
-    if (rc == SQLITE_DONE) {
+    if (rc == SQLITE_DONE && changed > 0) {
         char sum[128];
         snprintf(sum, sizeof(sum), "Task #%lld updated: status=%s", (long long)task_id, status ? status : "same");
         belya_agent_log_timeline(agent, "task_updated", sum);
@@ -2301,7 +2305,17 @@ int64_t belya_agent_cron_create(BelyaAgent *agent, const char *name, const char 
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return -1;
     belya_agent_log_timeline(agent, "cron_created", name);
-    return (int64_t)sqlite3_last_insert_rowid(agent->db);
+    /* last_insert_rowid() is only meaningful for the statement that just ran:
+       after log_timeline() it is the timeline row, and after ON CONFLICT DO
+       UPDATE it is stale anyway. Read the job's own id back by name. */
+    int64_t job_id = -1;
+    sqlite3_stmt *idq = NULL;
+    if (sqlite3_prepare_v2(agent->db, "SELECT id FROM cron_jobs WHERE name = ?;", -1, &idq, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(idq, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(idq) == SQLITE_ROW) job_id = sqlite3_column_int64(idq, 0);
+        sqlite3_finalize(idq);
+    }
+    return job_id;
 }
 
 char *belya_agent_cron_list(BelyaAgent *agent) {

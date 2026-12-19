@@ -125,6 +125,19 @@ static inline bool is_safe_shell_path(const char *p) {
    With python3 -S a real check finishes in ~20-200ms, so this is pure headroom. */
 #define PREFLIGHT_TIMEOUT_MS 10000
 
+/* lsp_preflight_diagnostics() returns a JSON status object for the
+   non-diagnostic outcomes (clean / unavailable / unknown); only a real
+   diagnostics report is a finding. The write/edit preflight used to rely on
+   NULL meaning "nothing to report". */
+static char *lsp_finding_only(char *lsp_result) {
+    if (!lsp_result) return NULL;
+    if (lsp_result[0] == '{' && strstr(lsp_result, "\"status\"") != NULL) {
+        free(lsp_result);
+        return NULL;
+    }
+    return lsp_result;
+}
+
 char *belya_harness_preflight_check(const char *path) {
     if (!path) return NULL;
     const char *ext = strrchr(path, '.');
@@ -278,7 +291,7 @@ char *belya_harness_preflight_check(const char *path) {
 
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         dyn_str_free(&raw_out);
-        char *lsp_diag = lsp_preflight_diagnostics(path);
+        char *lsp_diag = lsp_finding_only(lsp_preflight_diagnostics(path));
         if (lsp_diag) {
             DynString diag = dyn_str_new();
             dyn_str_appendf(&diag, "%s\n\n[Structured Compiler Diagnostics]\n{\n  \"file\": \"%s\",\n  \"status\": \"error\",\n  \"raw_output\": ", lsp_diag, path);
@@ -295,7 +308,7 @@ char *belya_harness_preflight_check(const char *path) {
         return NULL;
     }
 
-    char *lsp_diag = lsp_preflight_diagnostics(path);
+    char *lsp_diag = lsp_finding_only(lsp_preflight_diagnostics(path));
     DynString diag = dyn_str_new();
     if (lsp_diag) {
         dyn_str_appendf(&diag, "%s\n\n%s\n\n[Structured Compiler Diagnostics]\n{\n  \"file\": \"%s\",\n  \"status\": \"error\",\n  \"raw_output\": ", lsp_diag, raw_out.data, path);
@@ -3308,7 +3321,21 @@ char *belya_harness_find_callers(BelyaHarness *h, const char *symbol_name) {
         dyn_str_appendf(&not_found, "No callers found for symbol '%s' in symbols index.", symbol_name);
         return not_found.data;
     }
-    dyn_str_appendf(&ds, "Total Callers: %d\n", callers);
+    /* The list is capped at 30 for context size. Reporting the capped count as
+       the total told the caller it had seen every call site. */
+    int total = callers;
+    sqlite3_stmt *cnt = NULL;
+    if (sqlite3_prepare_v2(h->agent->db,
+            "SELECT COUNT(*) FROM symbols WHERE symbol_name = ? AND kind = 'CALL';",
+            -1, &cnt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(cnt, 1, symbol_name, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(cnt) == SQLITE_ROW) total = sqlite3_column_int(cnt, 0);
+        sqlite3_finalize(cnt);
+    }
+    if (total > callers)
+        dyn_str_appendf(&ds, "Total Callers: %d (showing first %d)\n", total, callers);
+    else
+        dyn_str_appendf(&ds, "Total Callers: %d\n", total);
     return ds.data;
 }
 
@@ -3974,7 +4001,7 @@ static char *tool_lsp_query(BelyaAgent *agent, const JsonValue *args) {
     if (!action || strcmp(action, "diagnostics") == 0) {
         char *diag = lsp_preflight_diagnostics(file);
         if (diag) return diag;
-        return xstrdup("{\"status\": \"clean\", \"diagnostics\": []}");
+        return xstrdup("{\"status\": \"unknown\", \"diagnostics\": [], \"reason\": \"diagnostics preflight returned no result\"}");
     }
 
     LspServerType type = lsp_detect_server_for_file(file);
