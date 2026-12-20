@@ -13,5 +13,5 @@ category: evolution
    - Phase 3: Arena Benchmark Execution (Exercism/Aider universal test suite + RSS/speed measurement).
    - Phase 4: Reflection & Promotion (if candidate surpasses champion across all metrics, promote to production).
 2. Safety Sandbox:
-   - Always isolate experimental mutations in `belya-evolve/` or `evolve/almaz`.
+   - Always isolate experimental mutations in the sandbox created by `belya-evolve/evolve_sandbox.py` (it works in `/tmp/belya_evolve_sandbox`).
    - Never mutate production branches directly without 100% benchmark and test verification.

@@ -9,7 +9,7 @@ This directory houses Belya's **core autonomous software engineering skills**.
 | Directory | Scope & Purpose | Target Engine |
 | :--- | :--- | :--- |
 | **`skills/`** (This directory) | **Core Autonomous SE Skills**: Fundamental engineering, debugging, code review, safety guardrails, benchmarking, and host/VPS operations used directly by Belya in autonomous execution. | Core Agent (`belya_agent_load_disk_skills`) & `.well-known/agent-skills/` |
-| **`company/skills/`** | **Enterprise Departmental Role Skills**: 21 SDLC role-specialized skillsets (e.g., Backend Systems, Frontend Engineering, QA Test Automation, DevOps Cloud Ops, Product Management, Security Governance, Customer Success) used in the simulated enterprise engineering organization. | Multi-Agent Company Simulation (`belya_company.c`) |
+| **`company/skills/`** | **Enterprise Departmental Role Skills**: 17 SDLC role-specialized skillsets (e.g., Backend Systems, Frontend Engineering, QA Test Automation, DevOps Cloud Ops, Product Management, Security Governance, Customer Success) used in the simulated enterprise engineering organization. | Multi-Agent Company Simulation (`belya_company.c`) |
 
 ---
 
