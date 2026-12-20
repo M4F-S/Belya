@@ -15,7 +15,7 @@ category: devops
 | Branch | `main` (== `origin/main`) | `main` (== `origin/main`) |
 | Unit | `belya.service` | `almaz.service` (supervised by `almaz-watchdog`) |
 | Active artifact | `belya` (chattr +i) | `almaz` (chattr +i) — the slot the watchdog `execv`s, from `.deploy_state` |
-| Provenance | — | `.deploy_meta` (regenerate with `/usr/local/libexec/almaz/deploy_meta.sh`) |
+| Provenance | `.deploy_meta` (regenerate with `tools/deploy_meta.sh`) | `.deploy_meta` (regenerate with `/usr/local/libexec/almaz/deploy_meta.sh`) |
 
 ## Build vs deploy — they are different things
 
@@ -45,7 +45,7 @@ tamper lock real, rather than something the agent can remove itself.)
    - `sha256sum /proc/$(systemctl show <svc> -p MainPID --value)/exe` — the *running*
      image, which must match (a rebuild without restart shows up here)
    - `systemctl is-active <svc>`; Almaz only: `./almaz --selfest`
-   - Almaz only: run `deploy_meta.sh`, then confirm every declared slot hash equals the file
+   - Both repos write `.deploy_meta` on every deploy (Belya: `tools/deploy_meta.sh`). Almaz only: also run `deploy_meta.sh`, then confirm every declared slot hash equals the file
 4. Never hand-edit `.deploy_meta` — regenerate it with the generator.
 
 ## Pushing to GitHub

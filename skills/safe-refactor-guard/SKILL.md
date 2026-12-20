@@ -25,7 +25,7 @@ Execute complex, multi-file architectural refactors with zero broken references,
 
 3. **Incremental Guided Mutation**:
    - Edit files one by one using `edit_file` with `verify_compile=true` whenever applicable.
-   - For C/C++ files, the harness preflight watchdog automatically checks syntax before accepting the edit.
+   - With `verify_compile=true`, the harness preflight watchdog checks syntax after the write and reverts the edit if it fails. Without the flag the edit stays on disk and the failure is only a warning.
    - Update header prototypes first, then implementation files, then external call sites.
 
 4. **Post-Refactor Verification**:
