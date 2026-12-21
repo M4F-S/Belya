@@ -2,6 +2,7 @@
 #include "telegram_adapter.h"
 #include "belya_channel.h"
 #include "telegram_render.h"
+#include "chat_bridge_adapter.h"
 #include "build_info.h"
 #include <curl/curl.h>
 #include <signal.h>
@@ -723,7 +724,18 @@ void telegram_bot_run(TelegramBot *bot, BelyaHarness *harness) {
     printf("Model:           \033[1;33m%s\033[0m\n", harness->agent->gateway->model);
     printf("Listening for Telegram updates via long polling...\n\n");
 
+    /* Sovereign Agent Hub C99 Unix-socket bridge: exposes this same harness to
+       the hub's chat UI. Path is overridable for tests (BELYA_CHAT_SOCK);
+       a bind failure is non-fatal — the Telegram daemon keeps running. */
+    const char *chat_sock_env = getenv("BELYA_CHAT_SOCK");
+    const char *chat_sock_path = (chat_sock_env && chat_sock_env[0]) ? chat_sock_env
+                                                                    : "/run/agent-mesh/belya-chat.sock";
+    BelyaChatBridgeCtx chat_bridge_ctx;
+    ChatSocketServer *chat_bridge = belya_chat_bridge_start(harness, &chat_bridge_ctx, chat_sock_path, 0660);
+
     while (bot->running && !g_telegram_interrupted) {
+        /* Serve one pending bridge request before the next Telegram long poll. */
+        if (chat_bridge) belya_chat_bridge_poll(chat_bridge, harness, 0);
         belya_omnichannel_poll_env(harness);
         {
             size_t gc_now = belya_subagent_maybe_gc(harness->agent, belya_agent_monotonic_now(), BELYA_SUBAGENT_GC_INTERVAL_SECONDS);
@@ -731,7 +743,9 @@ void telegram_bot_run(TelegramBot *bot, BelyaHarness *harness) {
         }
         JsonValue *poll_p = json_create_object();
         json_obj_add(poll_p, "offset", json_create_number(bot->last_update_id + 1));
-        json_obj_add(poll_p, "timeout", json_create_number(5));
+        /* 1s (not 5s): the long poll is the one blocking call in the loop, and a
+           bridge request waiting behind it would otherwise stall up to 5s. */
+        json_obj_add(poll_p, "timeout", json_create_number(1));
 
         JsonValue *poll_resp = telegram_http_post(bot, "getUpdates", poll_p);
         json_free(poll_p);
@@ -1346,6 +1360,8 @@ void telegram_bot_run(TelegramBot *bot, BelyaHarness *harness) {
     }
 
     printf("\033[1;33m[Telegram Bot] Service shutting down gracefully.\033[0m\n");
+
+    if (chat_bridge) belya_chat_bridge_stop(chat_bridge);
 
     /* Phase 1c.1: do not let a background child outlive the agent it writes
        through. Give in-flight children a bounded window; anything still running
