@@ -14,6 +14,9 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "chat_bridge_adapter.h"
 
 #ifndef __has_feature
 #define __has_feature(x) 0
@@ -6594,6 +6597,44 @@ static void test_block1_tool_honesty(void) {
     }
 }
 
+/* Chat bridge (Sovereign Agent Hub C99 Unix-socket bridge): the adapter must
+   bind the configured socket and answer a status request from a real client. */
+static void test_chat_bridge_adapter(void) {
+    printf("[Test] Chat bridge: binds its socket and answers a status request...\n");
+    const char *sock = "/tmp/belya_chat_bridge_selftest.sock";
+    unlink(sock);
+    ModelGateway *gw = model_gateway_init("http://127.0.0.1:1/v1/chat/completions", "k", "m");
+    BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+    BelyaHarness *h = belya_harness_init(agent);
+    assert(h != NULL);
+    BelyaChatBridgeCtx ctx;
+    ChatSocketServer *srv = belya_chat_bridge_start(h, &ctx, sock, 0660);
+    assert(srv != NULL);
+    assert(access(sock, F_OK) == 0);
+
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(cfd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+    assert(connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    const char *req = "{\"op\":\"status\"}\n";
+    assert(write(cfd, req, strlen(req)) == (ssize_t)strlen(req));
+    belya_chat_bridge_poll(srv, h, 0);
+    char buf[2048];
+    ssize_t n = read(cfd, buf, sizeof(buf) - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strstr(buf, "\"ok\":true") != NULL);
+    close(cfd);
+
+    belya_chat_bridge_stop(srv);
+    assert(access(sock, F_OK) != 0);
+    belya_harness_free(h);
+    model_gateway_free(gw);
+}
+
 int main(void) {
     printf("\n================ Running BelyaHarness & BelyaAgent Super Strict Test Suite ================\n");
     test_dyn_string();
@@ -6684,6 +6725,7 @@ int main(void) {
     test_corrupt_memory_db_reports_error();
     test_bash_e2big_reports_failure();
     test_block1_tool_honesty();
+    test_chat_bridge_adapter();
     printf("================ All Tests Passed Successfully (87/87 - 100%%) ================\n\n");
     return 0;
 }
