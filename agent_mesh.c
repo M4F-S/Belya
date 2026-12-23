@@ -51,10 +51,15 @@ static double mesh_get_time_ms(void) {
     return (double)tv.tv_sec * 1000.0 + (double)tv.tv_usec / 1000.0;
 }
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0   /* glibc only exposes it with _GNU_SOURCE; main() ignores SIGPIPE */
+#endif
+
 static bool mesh_write_all(int fd, const char *data, size_t len) {
     size_t written = 0;
     while (written < len) {
-        ssize_t n = write(fd, data + written, len - written);
+        ssize_t n = send(fd, data + written, len - written, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         written += (size_t)n;
     }
@@ -155,6 +160,9 @@ static void *mesh_server_worker(void *arg) {
 
         int conn = accept(mesh->listen_fd, NULL, NULL);
         if (conn < 0) continue;
+        /* Never leak accepted connections into forked children (MCP servers,
+           tools). The listener itself is CLOEXEC too (see agent_mesh_start). */
+        fcntl(conn, F_SETFD, FD_CLOEXEC);
 
 #if defined(SO_PEERCRED) && defined(__linux__)
         /* Permissions are not enough on a shared /tmp: verify the peer's uid. */
@@ -265,13 +273,23 @@ bool agent_mesh_start(AgentMesh *mesh) {
         mesh->running = true;
         return true;
     }
+    int probe_errno = (test_fd >= 0) ? errno : 0;
     if (test_fd >= 0) close(test_fd);
+    if (probe_errno == EACCES || probe_errno == EPERM) {
+        /* The socket path exists but this process may not connect to it: a
+           permission problem, NOT a stale socket. Unlinking here would destroy
+           a live listener owned by another user (e.g. a shared runtime dir). */
+        return false;
+    }
 
     // Stale socket or fresh startup: bind as server
     unlink(mesh->socket_path);
 
     int srv_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv_fd < 0) return false;
+    /* Close-on-exec: MCP servers and other children forked while the mesh runs
+       must not inherit the listening socket and accept mesh traffic. */
+    fcntl(srv_fd, F_SETFD, FD_CLOEXEC);
 
     int opt = 1;
     setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -311,7 +329,7 @@ bool agent_mesh_start(AgentMesh *mesh) {
     return true;
 }
 
-static bool resolve_target_socket(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max) {
+static bool resolve_target_socket_raw(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max) {
     if (!out_path || out_max < 16) return false;
 
     const char *tgt = (target && strlen(target) > 0) ? target : "peer";
@@ -332,6 +350,12 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
        fell through to this node's socket and returned [Belya Peer Response]). */
     if (mesh->agent_name[0] != '\0' && strcmp(tgt, mesh->agent_name) == 0) return false;
 
+    /* A peer is a name, not a path: a slash would let the candidate
+       interpolation below point at arbitrary files. The absolute-path branch
+       above stays for explicit socket paths (tests), but those are still
+       rejected by resolve_target_socket() when they land on our own socket. */
+    if (strchr(tgt, '/') != NULL) return false;
+
     // If running in client mode on a shared socket (e.g. test harness)
     if (mesh->is_client && mesh->socket_path[0] != '\0') {
         if (access(mesh->socket_path, F_OK) == 0) {
@@ -348,13 +372,9 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
         return true;
     }
 
-    // Check /tmp/<target>_mesh.sock
-    char cand2[108];
-    snprintf(cand2, sizeof(cand2), "/tmp/%.80s_mesh.sock", tgt);
-    if (access(cand2, F_OK) == 0) {
-        safe_copy_str(out_path, cand2, out_max);
-        return true;
-    }
+    /* No /tmp/<target>_mesh.sock fallback: /tmp is world-writable, so any local
+       user could pre-create it and receive (or forge) consultations. Peers
+       live in the administrator-managed /run/agent-mesh directory only. */
 
     /* Legacy shared path. It is a symlink to whichever node started first, so it
        is only this peer's socket when the link target is named after it. */
@@ -378,6 +398,24 @@ static bool resolve_target_socket(const AgentMesh *mesh, const char *target, cha
     return true;
 }
 
+/* True when path is this node's own mesh socket (same name or same inode —
+   catches the legacy mesh.sock symlink and any absolute path or alias that
+   lands on it). Client mode is exempt: there socket_path is a shared listener
+   owned by another process (multi-agent tests). */
+static bool mesh_same_socket(const AgentMesh *mesh, const char *path) {
+    if (!mesh || !path || !mesh->socket_path[0]) return false;
+    if (strcmp(path, mesh->socket_path) == 0) return true;
+    struct stat a, b;
+    if (stat(path, &a) != 0 || stat(mesh->socket_path, &b) != 0) return false;
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+static bool resolve_target_socket(const AgentMesh *mesh, const char *target, char *out_path, size_t out_max) {
+    if (!resolve_target_socket_raw(mesh, target, out_path, out_max)) return false;
+    if (mesh && !mesh->is_client && mesh_same_socket(mesh, out_path)) return false;
+    return true;
+}
+
 char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action, const char *query_json, int timeout_ms) {
     if (!mesh) return NULL;
 
@@ -388,6 +426,7 @@ char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action
 
     int cli_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (cli_fd < 0) return NULL;
+    fcntl(cli_fd, F_SETFD, FD_CLOEXEC);
 
     struct timeval tv;
     tv.tv_sec = timeout_ms > 0 ? (timeout_ms / 1000) : 4;
@@ -459,18 +498,32 @@ char *agent_mesh_consult(AgentMesh *mesh, const char *target, const char *action
         return NULL;
     }
 
+    /* Read the whole reply line: one read() can return half a line, and a
+       truncated JSON fragment used to be returned as a "successful" answer. */
     char resp_buf[8192];
-    ssize_t nr = read(cli_fd, resp_buf, sizeof(resp_buf) - 1);
+    size_t used = 0;
+    bool complete = false;
+    while (used < sizeof(resp_buf) - 1) {
+        ssize_t nr = read(cli_fd, resp_buf + used, sizeof(resp_buf) - 1 - used);
+        if (nr < 0 && errno == EINTR) continue;
+        if (nr <= 0) break;
+        used += (size_t)nr;
+        resp_buf[used] = '\0';
+        if (memchr(resp_buf, '\n', used) != NULL) {
+            complete = true;
+            break;
+        }
+    }
     close(cli_fd);
 
-    if (nr <= 0) return NULL;
-    resp_buf[nr] = '\0';
+    if (!complete || used == 0) return NULL;
 
     char *nl = strchr(resp_buf, '\n');
     if (nl) *nl = '\0';
 
+    if (!resp_buf[0]) return NULL;
     JsonValue *resp_jv = json_parse(resp_buf);
-    if (!resp_jv) return strdup(resp_buf);
+    if (!resp_jv) return NULL;   /* incomplete/garbled reply is not an answer */
 
     JsonValue *p_val = json_obj_get(resp_jv, "payload");
     char *res = NULL;
