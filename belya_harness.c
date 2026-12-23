@@ -1919,7 +1919,11 @@ static char *tool_cron_create(BelyaAgent *agent, const JsonValue *args) {
     const char *prompt = json_obj_get_str(args, "prompt");
     if (!name || !schedule || !prompt) return xstrdup("Error: Missing 'name', 'schedule', or 'prompt'.");
     int64_t cid = belya_agent_cron_create(agent, name, schedule, prompt);
-    if (cid < 0) return xstrdup("Error: Failed to register cron job.");
+    if (cid < 0) {
+        DynString es = dyn_str_new();
+        dyn_str_appendf(&es, "Error: Failed to register cron job (unsupported schedule '%s': use 5-field cron, @hourly/@daily/@weekly/@monthly/@yearly, or intervals like 90s/5m/2h/1d).", schedule);
+        return es.data;
+    }
     DynString ds = dyn_str_new();
     dyn_str_appendf(&ds, "Cron job '%s' (#%lld) registered with schedule '%s'.", name, (long long)cid, schedule);
     return ds.data;
@@ -3963,7 +3967,10 @@ char *belya_mesh_collaborate(BelyaHarness *h, const char *target, const char *ac
         h->mesh = agent_mesh_init("belya", NULL);
         if (h->mesh) {
             agent_mesh_set_handler(h->mesh, belya_mesh_incoming_handler, h);
-            agent_mesh_start(h->mesh);
+            if (!agent_mesh_start(h->mesh)) {
+                fprintf(stderr, "\033[1;33m[Mesh] Warning: could not listen on %s; peer consultations will report offline.\033[0m\n",
+                        agent_mesh_get_socket_path(h->mesh));
+            }
         }
     }
     if (!h->mesh) {
@@ -5143,7 +5150,10 @@ BelyaHarness *belya_harness_init_bounded(BelyaAgent *agent, const char *tools_wh
         h->mesh = agent_mesh_init("belya", NULL);
         if (h->mesh) {
             agent_mesh_set_handler(h->mesh, belya_mesh_incoming_handler, h);
-            agent_mesh_start(h->mesh);
+            if (!agent_mesh_start(h->mesh)) {
+                fprintf(stderr, "\033[1;33m[Mesh] Warning: could not listen on %s; peer consultations will report offline.\033[0m\n",
+                        agent_mesh_get_socket_path(h->mesh));
+            }
         }
     }
     /* Capture the workspace root exactly once, at first harness init.
@@ -6265,10 +6275,15 @@ bool belya_harness_load_mcp_config(BelyaHarness *h, const char *config_path) {
                         const char *resolved = getenv(var_name);
                         if (resolved && *resolved) {
                             setenv(env_k, resolved, 1);
+                            mcp_client_allow_env(env_k);
+                        } else {
+                            fprintf(stderr, "\033[1;33m[MCP] Warning: env %s=\"%s\" refers to unset variable %s; not passed to the server.\033[0m\n",
+                                    env_k, raw_v, var_name);
                         }
                     }
                 } else {
                     setenv(env_k, raw_v, 1);
+                    mcp_client_allow_env(env_k);
                 }
             }
         }

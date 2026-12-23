@@ -56,6 +56,59 @@ static void safe_write(int fd, const char *data, size_t len) {
     }
 }
 
+#define MCP_ENV_ALLOW_MAX 96
+static char *g_mcp_env_allow[MCP_ENV_ALLOW_MAX];
+static int g_mcp_env_allow_count = 0;
+
+/* Keep a config-declared variable (mcp_servers.json "env") in MCP children.
+   Every variable not listed here or in the fixed runtime allowlist is dropped
+   before exec: the daemon environment holds MODEL_API_KEY, OPENROUTER_API_KEY,
+   TELEGRAM_BOT_TOKEN, Slack/Discord/Tavily keys and GIT_SSH_COMMAND, which a
+   third-party npm/uv MCP server has no business reading. */
+void mcp_client_allow_env(const char *name) {
+    if (!name || !*name || g_mcp_env_allow_count >= MCP_ENV_ALLOW_MAX) return;
+    for (int i = 0; i < g_mcp_env_allow_count; i++) {
+        if (strcmp(g_mcp_env_allow[i], name) == 0) return;
+    }
+    char *dup = strdup(name);
+    if (!dup) return;
+    g_mcp_env_allow[g_mcp_env_allow_count++] = dup;
+}
+
+static void mcp_child_scrub_environment(void) {
+    static const char *const keep[] = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+        "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MESSAGES", "TERM", "TZ", "TMPDIR",
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "npm_config_cache",
+        "npm_config_prefix", "npm_config_registry", "UV_CACHE_DIR", "UV_INDEX_URL",
+    };
+    enum { ENV_MAX = 128 };
+    const char *names[ENV_MAX];
+    char *vals[ENV_MAX];
+    int n = 0;
+    size_t kc = sizeof(keep) / sizeof(keep[0]);
+    for (size_t i = 0; i < kc && n < ENV_MAX; i++) {
+        const char *v = getenv(keep[i]);
+        if (!v) continue;
+        char *d = strdup(v);
+        if (d) { names[n] = keep[i]; vals[n] = d; n++; }
+    }
+    for (int i = 0; i < g_mcp_env_allow_count && n < ENV_MAX; i++) {
+        const char *v = getenv(g_mcp_env_allow[i]);
+        if (!v) continue;
+        char *d = strdup(v);
+        if (d) { names[n] = g_mcp_env_allow[i]; vals[n] = d; n++; }
+    }
+    clearenv();
+    for (int i = 0; i < n; i++) {
+        setenv(names[i], vals[i], 1);
+        free(vals[i]);
+    }
+}
+
 static MCPConfineFn g_confine_fn = NULL;
 static const char *g_confine_ws = NULL;
 
@@ -71,6 +124,12 @@ MCPClient *mcp_client_start(const char *command_line) {
     int stdout_pipe[2];
 
     if (pipe(stdin_pipe) == -1 || pipe(stdout_pipe) == -1) return NULL;
+    /* Close-on-exec on our own ends so other forks (next MCP server) do not
+       inherit them; dup2() below clears the flag on the child's stdin/stdout. */
+    for (int k = 0; k < 2; k++) {
+        fcntl(stdin_pipe[k], F_SETFD, FD_CLOEXEC);
+        fcntl(stdout_pipe[k], F_SETFD, FD_CLOEXEC);
+    }
 
     pid_t pid = fork();
     if (pid == -1) {
@@ -88,6 +147,16 @@ MCPClient *mcp_client_start(const char *command_line) {
         close(stdout_pipe[0]);
         dup2(stdout_pipe[1], STDOUT_FILENO);
         close(stdout_pipe[1]);
+
+        /* Close every inherited descriptor above stderr: the mesh listening
+           socket, other MCP servers' stdio pipes, journal handles, ... An MCP
+           server must talk only over its own stdin/stdout. */
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 65536) max_fd = 1024;
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+
+        /* Do not hand the daemon's credentials to an MCP server. */
+        mcp_child_scrub_environment();
 
         if (!getenv("XDG_CACHE_HOME")) setenv("XDG_CACHE_HOME", "/tmp/.cache", 1);
         if (!getenv("npm_config_cache")) setenv("npm_config_cache", "/tmp/.npm", 1);

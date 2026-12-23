@@ -42,6 +42,8 @@ MCPClient *mcp_client_start_http(const char *url);
  * linkable without sandbox.c (mcp_http_selftest links this file alone). */
 typedef void (*MCPConfineFn)(const char *workspace);
 void mcp_client_set_confine_hook(MCPConfineFn fn, const char *workspace);
+/* Keep this variable (e.g. from mcp_servers.json "env") in MCP child processes. */
+void mcp_client_allow_env(const char *name);
 
 JsonValue *mcp_client_request(MCPClient *client, const char *method, JsonValue *params);
 JsonValue *mcp_client_list_tools(MCPClient *client);

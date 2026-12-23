@@ -66,8 +66,11 @@ static int belya_export_skills_catalogue(void) {
         struct stat st;
         snprintf(skill_md, sizeof(skill_md), "%s/%.200s/SKILL.md", skills_dir, entry->d_name);
         if (stat(skill_md, &st) != 0) {
+            /* skills/README.md is documentation, not a skill; it used to be
+               exported as a skill named "README.md". */
+            if (strcmp(entry->d_name, "README.md") == 0) continue;
             snprintf(skill_md, sizeof(skill_md), "%s/%.200s", skills_dir, entry->d_name);
-            if (stat(skill_md, &st) != 0 || !strstr(entry->d_name, ".md")) continue;
+            if (stat(skill_md, &st) != 0 || !S_ISREG(st.st_mode) || !strstr(entry->d_name, ".md")) continue;
         }
 
         FILE *f = fopen(skill_md, "r");
@@ -150,6 +153,68 @@ static int belya_export_skills_catalogue(void) {
     dyn_str_free(&json);
 
     printf("✓ Successfully exported %d skills to .well-known/agent-skills/index.json (RFC 8615)\n", count);
+    return 0;
+}
+
+/* --export-sharegpt <file> [session_id] / --export-dpo <file> [session_id].
+   Without a session id the newest session in the DB is used. The DB is
+   opened read-only first: a typo in the directory must not create a fresh
+   empty belya_memory.sqlite and then report an empty export as success. */
+static int belya_export_cli(const char *out_path, const char *session_id, bool dpo) {
+    const char *db_path = "belya_memory.sqlite";
+    if (access(db_path, R_OK) != 0) {
+        fprintf(stderr, "export: database '%s' not found in this directory\n", db_path);
+        return 1;
+    }
+    char chosen[256];
+    chosen[0] = '\0';
+    const char *sid = session_id;
+    long msg_count = 0;
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        if (!sid) {
+            sqlite3_stmt *st = NULL;
+            if (sqlite3_prepare_v2(db, "SELECT id FROM sessions ORDER BY rowid DESC LIMIT 1;", -1, &st, NULL) == SQLITE_OK) {
+                if (sqlite3_step(st) == SQLITE_ROW) {
+                    const char *v = (const char *)sqlite3_column_text(st, 0);
+                    if (v) snprintf(chosen, sizeof(chosen), "%s", v);
+                }
+                sqlite3_finalize(st);
+            }
+            sid = chosen[0] ? chosen : NULL;
+        }
+        if (sid) {
+            sqlite3_stmt *cs = NULL;
+            if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM session_messages WHERE session_id = ?;", -1, &cs, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(cs, 1, sid, -1, SQLITE_STATIC);
+                if (sqlite3_step(cs) == SQLITE_ROW) msg_count = (long)sqlite3_column_int(cs, 0);
+                sqlite3_finalize(cs);
+            }
+        }
+        sqlite3_close(db);
+    }
+    if (!sid) {
+        fprintf(stderr, "export: no sessions in %s\n", db_path);
+        return 1;
+    }
+    if (msg_count <= 0) {
+        fprintf(stderr, "export: session '%s' has no stored messages in %s\n", sid, db_path);
+        return 1;
+    }
+
+    BelyaAgent *ag = belya_agent_init(NULL, "belya_memory.sqlite", NULL);
+    if (!ag) {
+        fprintf(stderr, "export: cannot open %s\n", db_path);
+        return 1;
+    }
+    bool ok = dpo ? belya_agent_export_dpo(ag, sid, out_path)
+                  : belya_agent_export_sharegpt(ag, sid, out_path);
+    belya_agent_free(ag);
+    if (!ok) {
+        fprintf(stderr, "export: session '%s' produced no export (dpo needs at least one prompt/answer pair)\n", sid);
+        return 1;
+    }
+    printf("Exported session %s to %s\n", sid, out_path);
     return 0;
 }
 
@@ -264,6 +329,10 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    /* A peer that disconnects while a socket write is in flight must not take
+       the daemon down: write() then returns EPIPE (-1) instead of raising
+       SIGPIPE, whose default action terminates the process. */
+    signal(SIGPIPE, SIG_IGN);
 
     if (!dump_requested) load_env_file(".env");
 
@@ -321,16 +390,12 @@ int main(int argc, char **argv) {
             return belya_export_skills_catalogue();
         } else if (strcmp(argv[i], "--export-sharegpt") == 0 && i + 1 < argc) {
             const char *outf = argv[++i];
-            BelyaAgent *ag = belya_agent_init(NULL, "belya_memory.sqlite", NULL);
-            bool ok = belya_agent_export_sharegpt(ag, NULL, outf);
-            belya_agent_free(ag);
-            return ok ? 0 : 1;
+            const char *sid = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : NULL;
+            return belya_export_cli(outf, sid, false);
         } else if (strcmp(argv[i], "--export-dpo") == 0 && i + 1 < argc) {
             const char *outf = argv[++i];
-            BelyaAgent *ag = belya_agent_init(NULL, "belya_memory.sqlite", NULL);
-            bool ok = belya_agent_export_dpo(ag, NULL, outf);
-            belya_agent_free(ag);
-            return ok ? 0 : 1;
+            const char *sid = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : NULL;
+            return belya_export_cli(outf, sid, true);
         } else if ((strcmp(argv[i], "--preset") == 0 || strcmp(argv[i], "-P") == 0) && i + 1 < argc) {
             preset_name = argv[++i];
         } else if (strcmp(argv[i], "--probe") == 0) {
@@ -371,6 +436,9 @@ int main(int argc, char **argv) {
             dump_db_path = argv[++i];
         } else if (argv[i][0] != '-' && !headless_prompt) {
             headless_prompt = argv[i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Unknown or incomplete option: %s (try --help)\n", argv[i]);
+            return 2;
         }
     }
 

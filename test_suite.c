@@ -6635,6 +6635,53 @@ static void test_chat_bridge_adapter(void) {
     model_gateway_free(gw);
 }
 
+static void test_block4_cron_schedule_honesty(void) {
+    printf("[Test] Block 4: cron_create rejects unparseable schedules and accepts @daily...\n");
+    ModelGateway *gw = model_gateway_init("http://127.0.0.1:1/v1/chat/completions", "k", "m");
+    BelyaAgent *agent = belya_agent_init(gw, ":memory:", "Test");
+    BelyaHarness *h = belya_harness_init(agent);
+    assert(h != NULL);
+    BelyaToolCallback cb = get_tool_cb(h, "cron_create");
+    assert(cb != NULL);
+
+    JsonValue *a = json_create_object();
+    json_obj_add(a, "name", json_create_string("block4-bad-sched"));
+    json_obj_add(a, "schedule", json_create_string("not a cron"));
+    json_obj_add(a, "prompt", json_create_string("x"));
+    char *res = cb(agent, a);
+    assert(res != NULL);
+    assert(strstr(res, "Error: Failed to register cron job") != NULL);
+    assert(strstr(res, "registered with schedule") == NULL);
+    free(res);
+    json_free(a);
+
+    sqlite3_stmt *st = NULL;
+    assert(sqlite3_prepare_v2(agent->db, "SELECT COUNT(*) FROM cron_jobs WHERE name='block4-bad-sched';", -1, &st, NULL) == SQLITE_OK);
+    assert(sqlite3_step(st) == SQLITE_ROW);
+    assert(sqlite3_column_int(st, 0) == 0);
+    sqlite3_finalize(st);
+
+    JsonValue *b = json_create_object();
+    json_obj_add(b, "name", json_create_string("block4-daily"));
+    json_obj_add(b, "schedule", json_create_string("@daily"));
+    json_obj_add(b, "prompt", json_create_string("x"));
+    res = cb(agent, b);
+    assert(res != NULL);
+    assert(strstr(res, "registered with schedule '@daily'") != NULL);
+    free(res);
+    json_free(b);
+
+    st = NULL;
+    assert(sqlite3_prepare_v2(agent->db, "SELECT next_run_at FROM cron_jobs WHERE name='block4-daily';", -1, &st, NULL) == SQLITE_OK);
+    assert(sqlite3_step(st) == SQLITE_ROW);
+    const char *nra = (const char *)sqlite3_column_text(st, 0);
+    assert(nra != NULL && strncmp(nra, "9999", 4) != 0);
+    sqlite3_finalize(st);
+
+    belya_harness_free(h);
+    model_gateway_free(gw);
+}
+
 int main(void) {
     printf("\n================ Running BelyaHarness & BelyaAgent Super Strict Test Suite ================\n");
     test_dyn_string();
@@ -6726,6 +6773,7 @@ int main(void) {
     test_bash_e2big_reports_failure();
     test_block1_tool_honesty();
     test_chat_bridge_adapter();
+    test_block4_cron_schedule_honesty();
     printf("================ All Tests Passed Successfully (87/87 - 100%%) ================\n\n");
     return 0;
 }

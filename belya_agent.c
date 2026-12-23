@@ -2259,6 +2259,19 @@ static long long cron_next_after(const char *spec, time_t now) {
         }
     }
 
+    /* Common nicknames (@hourly, @daily, ...) map to the equivalent 5-field
+       form; anything else starting with '@' is not a schedule. */
+    if (spec[0] == '@') {
+        const char *mapped = NULL;
+        if (strcmp(spec, "@hourly") == 0) mapped = "0 * * * *";
+        else if (strcmp(spec, "@daily") == 0 || strcmp(spec, "@midnight") == 0) mapped = "0 0 * * *";
+        else if (strcmp(spec, "@weekly") == 0) mapped = "0 0 * * 0";
+        else if (strcmp(spec, "@monthly") == 0) mapped = "0 0 1 * *";
+        else if (strcmp(spec, "@yearly") == 0 || strcmp(spec, "@annually") == 0) mapped = "0 0 1 1 *";
+        if (!mapped) return 0;
+        spec = mapped;
+    }
+
     char f[5][32];
     if (sscanf(spec, "%31s %31s %31s %31s %31s", f[0], f[1], f[2], f[3], f[4]) != 5) return 0;
 
@@ -2287,9 +2300,11 @@ static void cron_format_utc(long long epoch, char *out, size_t cap) {
 int64_t belya_agent_cron_create(BelyaAgent *agent, const char *name, const char *schedule_cron, const char *prompt) {
     if (!agent || !agent->db || !name || !schedule_cron || !prompt) return -1;
     long long next_at = cron_next_after(schedule_cron, time(NULL));
+    /* An unparseable schedule used to be stored happily with next_run_at set to
+       9999-12-31: a job that reports success and can never fire. Refuse it. */
+    if (next_at <= 0) return -1;
     char next_buf[32];
-    if (next_at > 0) cron_format_utc(next_at, next_buf, sizeof(next_buf));
-    else snprintf(next_buf, sizeof(next_buf), "%s", "9999-12-31 23:59:59");
+    cron_format_utc(next_at, next_buf, sizeof(next_buf));
 
     const char *sql = "INSERT INTO cron_jobs (name, schedule_cron, prompt, next_run_at, is_active) "
                       "VALUES (?, ?, ?, ?, 1) "
@@ -2693,7 +2708,6 @@ bool belya_agent_export_sharegpt(BelyaAgent *agent, const char *session_id, cons
 
 bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const char *out_path) {
     if (!agent) return false;
-    (void)session_id;
 
     char default_path[256];
     if (!out_path || strlen(out_path) == 0) {
@@ -2706,30 +2720,75 @@ bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const cha
     FILE *f = fopen(out_path, "a");
     if (!f) return false;
 
+    /* Session messages come from the DB when a session id was given (the CLI
+       export runs after a restart with an empty in-memory history); otherwise
+       from this agent's in-memory conversation. */
+    typedef struct { char *role; char *content; } ExpMsg;
+    ExpMsg *msgs = NULL;
+    size_t msg_count = 0;
+    if (session_id && *session_id && agent->db) {
+        sqlite3_stmt *stmt = NULL;
+        const char *sql = "SELECT role, content FROM session_messages WHERE session_id = ? ORDER BY idx ASC;";
+        if (sqlite3_prepare_v2(agent->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
+            size_t cap = 0;
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                if (msg_count == cap) {
+                    size_t ncap = cap ? cap * 2 : 64;
+                    ExpMsg *nm = realloc(msgs, ncap * sizeof(*nm));
+                    if (!nm) break;
+                    msgs = nm;
+                    cap = ncap;
+                }
+                const char *r = (const char *)sqlite3_column_text(stmt, 0);
+                const char *c = (const char *)sqlite3_column_text(stmt, 1);
+                msgs[msg_count].role = strdup(r ? r : "");
+                msgs[msg_count].content = strdup(c ? c : "");
+                if (!msgs[msg_count].role || !msgs[msg_count].content) {
+                    free(msgs[msg_count].role);
+                    free(msgs[msg_count].content);
+                    break;
+                }
+                msg_count++;
+            }
+            sqlite3_finalize(stmt);
+        }
+    } else {
+        msgs = calloc(agent->msg_count ? agent->msg_count : 1, sizeof(*msgs));
+        if (msgs) {
+            for (size_t i = 0; i < agent->msg_count; i++) {
+                msgs[i].role = strdup(agent->messages[i].role ? agent->messages[i].role : "");
+                msgs[i].content = strdup(agent->messages[i].content ? agent->messages[i].content : "");
+                if (!msgs[i].role || !msgs[i].content) break;
+                msg_count++;
+            }
+        }
+    }
+
     int emitted_pairs = 0;
 
-    // Scan agent messages to extract preference triples (prompt, chosen, rejected)
-    for (size_t i = 0; i < agent->msg_count; i++) {
-        if (!agent->messages[i].role || strcmp(agent->messages[i].role, "user") != 0) continue;
-        const char *prompt_text = agent->messages[i].content ? agent->messages[i].content : "";
+    // Scan the conversation for preference triples (prompt, chosen, rejected)
+    for (size_t i = 0; i < msg_count; i++) {
+        if (!msgs[i].role || strcmp(msgs[i].role, "user") != 0) continue;
+        const char *prompt_text = msgs[i].content ? msgs[i].content : "";
 
         const char *chosen_text = NULL;
         const char *rejected_text = NULL;
 
         // Inspect subsequent assistant and tool responses for failure-recovery or final solution
-        for (size_t j = i + 1; j < agent->msg_count; j++) {
-            if (agent->messages[j].role && strcmp(agent->messages[j].role, "user") == 0) break;
+        for (size_t j = i + 1; j < msg_count; j++) {
+            if (msgs[j].role && strcmp(msgs[j].role, "user") == 0) break;
 
-            if (agent->messages[j].role && strcmp(agent->messages[j].role, "tool") == 0) {
-                const char *tc = agent->messages[j].content;
+            if (msgs[j].role && strcmp(msgs[j].role, "tool") == 0) {
+                const char *tc = msgs[j].content;
                 if (tc && (strstr(tc, "Error:") || strstr(tc, "FAILED") || strstr(tc, "denied"))) {
                     // Preceding assistant turn produced a rejected attempt
-                    if (j > 0 && agent->messages[j - 1].role && strcmp(agent->messages[j - 1].role, "assistant") == 0) {
-                        rejected_text = agent->messages[j - 1].content;
+                    if (j > 0 && msgs[j - 1].role && strcmp(msgs[j - 1].role, "assistant") == 0) {
+                        rejected_text = msgs[j - 1].content;
                     }
                 }
-            } else if (agent->messages[j].role && strcmp(agent->messages[j].role, "assistant") == 0) {
-                chosen_text = agent->messages[j].content;
+            } else if (msgs[j].role && strcmp(msgs[j].role, "assistant") == 0) {
+                chosen_text = msgs[j].content;
             }
         }
 
@@ -2751,6 +2810,12 @@ bool belya_agent_export_dpo(BelyaAgent *agent, const char *session_id, const cha
         }
         json_free(pair);
     }
+
+    for (size_t i = 0; i < msg_count; i++) {
+        free(msgs[i].role);
+        free(msgs[i].content);
+    }
+    free(msgs);
 
     fclose(f);
 
